@@ -495,7 +495,7 @@ table.db-table { width: 100%; border-collapse: collapse; font-size: 13px; }
   </div>
   <div class="nav-spacer"></div>
   <button class="btn-icon" id="theme-toggle" onclick="toggleTheme()" title="Switch light / dark mode" style="margin-right:8px">☀️</button>
-  <div style="font-size:11px;color:var(--border);margin-right:8px">v54.3</div>
+  <div style="font-size:11px;color:var(--border);margin-right:8px">v54.4</div>
   <div class="nav-user" id="nav-user" style="display:none">
     <div class="nav-avatar" id="nav-avatar"></div>
     <span id="nav-name" class="nav-name-text"></span>
@@ -1974,13 +1974,81 @@ const LIVEDEAD_OPTIONS = [
 
 let currentLiveDead = [];
 
-function initLiveDeadPicker() {
+// Live/dead details: the fluorochromes table first, then the built-in list
+function liveDeadInfo(fluorochrome, name) {
+  const fi  = getFluorInfo(fluorochrome);
+  const low = s => (s || '').toLowerCase();
+  const opt = LIVEDEAD_OPTIONS.find(o => low(o.fluorochrome) === low(fluorochrome) || low(o.name) === low(name));
+  return {
+    laser:      fi?.excitation_laser  || opt?.laser      || '',
+    symphony:   fi?.symphony_detector || opt?.symphony   || '',
+    aurora:     fi?.aurora_channel    || opt?.aurora     || '',
+    brightness: fi?.brightness        || opt?.brightness || ''
+  };
+}
+
+// Chips = built-in options + live/deads others used in saved panels (so a stain someone
+// added via "Other…" shows up for the whole lab once it is in a saved panel)
+let liveDeadChoices = [...LIVEDEAD_OPTIONS];
+
+function renderLiveDeadPicker() {
   const el = document.getElementById('livedead-picker');
   if (!el) return;
-  el.innerHTML = LIVEDEAD_OPTIONS.map(opt => `
-    <button class="ld-chip" onclick='addLiveDead(${JSON.stringify(opt)})'>
-      + ${opt.name}
-    </button>`).join('');
+  el.innerHTML = liveDeadChoices.map((opt, i) => `
+    <button class="ld-chip" onclick="addLiveDead(liveDeadChoices[${i}])">+ ${opt.name}</button>`).join('')
+    + `<button class="ld-chip" onclick="toggleCustomLiveDead()" style="border-style:dashed">+ Other…</button>
+    <div id="ld-custom-form" style="display:none;width:100%;margin-top:6px;gap:8px;flex-wrap:wrap;align-items:center;">
+      <input type="text" class="search-input" id="ld-custom-name" placeholder="Name, e.g. SYTOX Red" style="width:180px;font-size:12px;padding:5px 10px">
+      <input type="text" class="search-input" id="ld-custom-fluor" placeholder="Fluorochrome (optional)" list="ld-fluor-list" style="width:180px;font-size:12px;padding:5px 10px">
+      <datalist id="ld-fluor-list">${allFluorochromes.map(f => `<option value="${f.name}">`).join('')}</datalist>
+      <select class="search-input" id="ld-custom-laser" style="width:150px;font-size:12px;padding:5px 10px">
+        <option value="">Laser…</option>
+        <option value="355">355 nm — UV</option><option value="405">405 nm — Violet</option>
+        <option value="488">488 nm — Blue</option><option value="561">561 nm — Yellow-green</option>
+        <option value="638">638 nm — Red</option>
+      </select>
+      <button class="btn-save" style="padding:5px 12px;font-size:12px" onclick="addCustomLiveDead()">Add</button>
+    </div>`;
+}
+
+async function initLiveDeadPicker() {
+  renderLiveDeadPicker();
+  const { data } = await db.from('panel_rows').select('marker,fluorochrome').eq('notes', 'live_dead');
+  (data || []).forEach(r => {
+    const name = (r.marker || '').replace('☠️ ', '').trim();
+    if (!name || liveDeadChoices.some(o => o.name.toLowerCase() === name.toLowerCase())) return;
+    liveDeadChoices.push({ name, fluorochrome: r.fluorochrome || name, ...liveDeadInfo(r.fluorochrome, name) });
+  });
+  renderLiveDeadPicker();
+}
+
+function toggleCustomLiveDead() {
+  const form = document.getElementById('ld-custom-form');
+  if (!form) return;
+  form.style.display = form.style.display === 'none' ? 'flex' : 'none';
+  if (form.style.display === 'flex') document.getElementById('ld-custom-name')?.focus();
+}
+
+async function addCustomLiveDead() {
+  const name  = document.getElementById('ld-custom-name')?.value.trim();
+  const fluor = document.getElementById('ld-custom-fluor')?.value.trim() || name;
+  const laser = parseInt(document.getElementById('ld-custom-laser')?.value) || null;
+  if (!name) { toast('Enter a name for the live/dead stain', 'error'); return; }
+  // A new fluorochrome is added to the fluorochromes table so its laser is known lab-wide
+  // (and still there when the panel is reopened)
+  if (!getFluorInfo(fluor)) {
+    if (!laser) { toast('Pick the laser for this live/dead stain', 'error'); return; }
+    const { data, error } = await db.from('fluorochromes')
+      .insert({ name: fluor, excitation_laser: laser, notes: 'Live/dead, added from the panel builder', confirmed: false })
+      .select().single();
+    if (data) { allFluorochromes.push(data); fluorMap[fluor.toLowerCase()] = data; }
+    else console.warn('Could not add fluorochrome:', error?.message);
+  }
+  const info = liveDeadInfo(fluor, name);
+  const opt  = { name, fluorochrome: fluor, ...info, laser: info.laser || laser || '' };
+  if (!liveDeadChoices.some(o => o.name.toLowerCase() === name.toLowerCase())) liveDeadChoices.push(opt);
+  renderLiveDeadPicker();
+  addLiveDead(opt);
 }
 
 function addLiveDead(opt) {
@@ -2007,9 +2075,9 @@ function renderLiveDead() {
     <tr class="row-green">
       <td class="panel-marker">☠️ ${r.name}</td>
       <td class="panel-fluor">${r.fluorochrome}</td>
-      <td class="panel-detector">${r.laser} nm</td>
-      <td class="panel-detector">${r.symphony}</td>
-      <td class="panel-detector">${r.aurora}</td>
+      <td class="panel-detector">${r.laser ? r.laser + ' nm' : '—'}</td>
+      <td class="panel-detector">${r.symphony || '—'}</td>
+      <td class="panel-detector">${r.aurora || '—'}</td>
       <td><input type="text" class="dilution-input" placeholder="e.g. 1:500"
         value="${r.dilution||''}" onchange="currentLiveDead[0].dilution=this.value;savePanelToLocal()"></td>
       <td><button class="btn-remove" onclick="removeLiveDead()">✕</button></td>
@@ -2385,11 +2453,11 @@ async function loadPanelIntoBuilder(panelId) {
   // Restore live/dead if present
   const ldRow = data.find(r => r.notes === 'live_dead');
   if (ldRow) {
-    const fi = getFluorInfo(ldRow.fluorochrome);
+    const name = ldRow.marker.replace('☠️ ','');
     currentLiveDead = [{
-      name: ldRow.marker.replace('☠️ ',''),
+      name,
       fluorochrome: ldRow.fluorochrome,
-      laser: fi?.excitation_laser || '',
+      ...liveDeadInfo(ldRow.fluorochrome, name),
       dilution: ldRow.dilution || ''
     }];
     renderLiveDead();
@@ -3543,11 +3611,11 @@ async function usePanelForExperiment(panelId, panelName) {
 
   let liveDead = null;
   if (ldRow) {
-    const fi = getFluorInfo(ldRow.fluorochrome);
+    const name = ldRow.marker.replace('☠️ ','');
     liveDead = {
-      name:        ldRow.marker.replace('☠️ ',''),
+      name,
       fluorochrome:ldRow.fluorochrome,
-      laser:       fi?.excitation_laser || '',
+      laser:       liveDeadInfo(ldRow.fluorochrome, name).laser,
       dilution:    ldRow.dilution || ''
     };
   }
